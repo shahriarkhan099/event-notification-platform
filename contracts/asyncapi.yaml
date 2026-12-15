@@ -1,0 +1,422 @@
+asyncapi: 3.0.0
+info:
+  title: Notification Events
+  version: 1.0.0
+  license:
+    name: MIT
+    url: https://spdx.org/licenses/MIT.html
+  description: |
+    The notification platform reads order events to notify subscribers, and publishes every change to a subscription
+    from a transactional outbox. Both are CloudEvents 1.0 in structured JSON mode, delivered at least once, so
+    consumers deduplicate on `source` and `id`.
+defaultContentType: application/cloudevents+json
+servers:
+  production:
+    host: "{broker}"
+    protocol: kafka-secure
+    description: The production cluster. Locally, docker compose runs a plaintext broker on 127.0.0.1:9094 instead.
+    variables:
+      broker:
+        description: Any of the cluster's bootstrap brokers, as listed in KAFKA_BROKERS.
+    security:
+      - $ref: "#/components/securitySchemes/saslScram"
+channels:
+  orderEvents:
+    address: orders.events
+    description: >-
+      Owned by the order pipeline, whose contract defines these messages. In AWS an EventBridge pipe forwards them to a
+      FIFO SQS queue with the order id as the message group, so the delivery function handles each order's events in
+      order and holds back the rest of an order while one of its events is retried.
+    messages:
+      orderPlaced:
+        $ref: "#/components/messages/orderPlaced"
+      orderConfirmed:
+        $ref: "#/components/messages/orderConfirmed"
+      orderRejected:
+        $ref: "#/components/messages/orderRejected"
+  subscriptionEvents:
+    address: notification.subscriptions
+    description: Keyed by subscription id, so each subscription's events are consumed in the order they happened.
+    messages:
+      subscriptionCreated:
+        $ref: "#/components/messages/subscriptionCreated"
+      subscriptionVerified:
+        $ref: "#/components/messages/subscriptionVerified"
+      subscriptionDeleted:
+        $ref: "#/components/messages/subscriptionDeleted"
+operations:
+  notifySubscribers:
+    action: receive
+    channel:
+      $ref: "#/channels/orderEvents"
+    summary: Notifies each subscriber to the event's customer and type, once per subscription.
+    bindings:
+      kafka:
+        groupId:
+          type: string
+          pattern: "^[\\w.-]+$"
+          description: >-
+            One group per deployment. The pipe in AWS uses `<stack name>-notification-delivery`, and the local
+            consumer uses KAFKA_GROUP_ID, which defaults to `notification-delivery`.
+          examples: [notification-platform-notification-delivery, notification-delivery]
+        bindingVersion: 0.5.0
+    messages:
+      - $ref: "#/channels/orderEvents/messages/orderPlaced"
+      - $ref: "#/channels/orderEvents/messages/orderConfirmed"
+      - $ref: "#/channels/orderEvents/messages/orderRejected"
+  publishSubscriptionEvents:
+    action: send
+    channel:
+      $ref: "#/channels/subscriptionEvents"
+    summary: The outbox relay publishes each committed change.
+    messages:
+      - $ref: "#/channels/subscriptionEvents/messages/subscriptionCreated"
+      - $ref: "#/channels/subscriptionEvents/messages/subscriptionVerified"
+      - $ref: "#/channels/subscriptionEvents/messages/subscriptionDeleted"
+components:
+  securitySchemes:
+    saslScram:
+      type: scramSha512
+      description: In AWS the pipe and the outbox relay each read their username and password from Secrets Manager.
+  messages:
+    orderPlaced:
+      name: order.placed
+      title: Order placed
+      summary: A customer placed an order. It stays pending until its stock is reserved.
+      traits:
+        - $ref: "#/components/messageTraits/orderEvent"
+      payload:
+        $ref: "#/components/schemas/OrderPlaced"
+      examples:
+        - name: placed
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6a2-8e20-7b11-a7c5-6d2f0e4b9a13
+            source: /order-pipeline
+            type: order.placed
+            subject: 0193c6a2-8e1f-7c4e-9a52-3c1d7f0b5e21
+            time: "2026-12-15T09:30:00.000Z"
+            datacontenttype: application/json
+            data:
+              orderId: 0193c6a2-8e1f-7c4e-9a52-3c1d7f0b5e21
+              customerId: customer-1
+              sku: mug
+              qty: 2
+            traceparent: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01
+    orderConfirmed:
+      name: order.confirmed
+      title: Order confirmed
+      summary: Stock was reserved for the order.
+      traits:
+        - $ref: "#/components/messageTraits/orderEvent"
+      payload:
+        $ref: "#/components/schemas/OrderConfirmed"
+      examples:
+        - name: confirmed
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6a2-9b44-7d08-b1e3-2a6c4f8d0e57
+            source: /order-pipeline
+            type: order.confirmed
+            subject: 0193c6a2-8e1f-7c4e-9a52-3c1d7f0b5e21
+            time: "2026-12-15T09:30:01.250Z"
+            datacontenttype: application/json
+            data:
+              orderId: 0193c6a2-8e1f-7c4e-9a52-3c1d7f0b5e21
+              customerId: customer-1
+              sku: mug
+              qty: 2
+    orderRejected:
+      name: order.rejected
+      title: Order rejected
+      summary: The order could not be fulfilled.
+      traits:
+        - $ref: "#/components/messageTraits/orderEvent"
+      payload:
+        $ref: "#/components/schemas/OrderRejected"
+      examples:
+        - name: outOfStock
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6a3-04c1-7a2e-8f6d-91b5e3c7a204
+            source: /order-pipeline
+            type: order.rejected
+            subject: 0193c6a2-f7d0-7e35-a4b8-5c0e2d9f6a18
+            time: "2026-12-15T09:31:12.008Z"
+            datacontenttype: application/json
+            data:
+              orderId: 0193c6a2-f7d0-7e35-a4b8-5c0e2d9f6a18
+              customerId: customer-2
+              sku: lamp
+              qty: 40
+              reason: out_of_stock
+    subscriptionCreated:
+      name: subscription.created
+      title: Subscription created
+      summary: >-
+        A customer subscribed to an order event. A pending subscription is not notified until it is verified. The
+        contact address is personal data, so it is left out.
+      traits:
+        - $ref: "#/components/messageTraits/subscriptionEvent"
+      payload:
+        $ref: "#/components/schemas/SubscriptionCreated"
+      examples:
+        - name: created
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6b0-12aa-7f3e-8c41-7d2e9a5b0c66
+            source: /notification-platform
+            type: subscription.created
+            subject: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+            time: "2026-12-15T09:00:00.000Z"
+            datacontenttype: application/json
+            data:
+              subscriptionId: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+              userId: customer-1
+              channel: email
+              topic: order.confirmed
+              status: pending
+            traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01
+    subscriptionVerified:
+      name: subscription.verified
+      title: Subscription verified
+      summary: The customer proved they hold the address, so the subscription is now notified.
+      traits:
+        - $ref: "#/components/messageTraits/subscriptionEvent"
+      payload:
+        $ref: "#/components/schemas/SubscriptionVerified"
+      examples:
+        - name: verified
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6b2-4c18-7a61-9e07-3b5d8f2a1c44
+            source: /notification-platform
+            type: subscription.verified
+            subject: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+            time: "2026-12-15T09:02:41.307Z"
+            datacontenttype: application/json
+            data:
+              subscriptionId: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+              userId: customer-1
+    subscriptionDeleted:
+      name: subscription.deleted
+      title: Subscription deleted
+      summary: A customer unsubscribed.
+      traits:
+        - $ref: "#/components/messageTraits/subscriptionEvent"
+      payload:
+        $ref: "#/components/schemas/SubscriptionDeleted"
+      examples:
+        - name: deleted
+          headers:
+            content-type: application/cloudevents+json
+          payload:
+            specversion: "1.0"
+            id: 0193c6d4-5e07-7b9a-9d13-6f0c2b8e4a71
+            source: /notification-platform
+            type: subscription.deleted
+            subject: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+            time: "2026-12-15T11:45:20.512Z"
+            datacontenttype: application/json
+            data:
+              subscriptionId: 0193c6b0-12a9-7c55-b0d2-4e8f1a3c7d90
+              userId: customer-1
+  messageTraits:
+    orderEvent:
+      contentType: application/cloudevents+json
+      headers:
+        $ref: "#/components/schemas/StructuredModeHeaders"
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: The order id, which keeps each order's events on one partition.
+          bindingVersion: 0.5.0
+    subscriptionEvent:
+      contentType: application/cloudevents+json
+      headers:
+        $ref: "#/components/schemas/StructuredModeHeaders"
+      bindings:
+        kafka:
+          key:
+            type: string
+            format: uuid
+            description: The subscription id, which keeps each subscription's events on one partition.
+          bindingVersion: 0.5.0
+  schemas:
+    StructuredModeHeaders:
+      type: object
+      required: [content-type]
+      properties:
+        content-type:
+          type: string
+          const: application/cloudevents+json
+    CloudEvent:
+      type: object
+      description: The CloudEvents 1.0 envelope.
+      required: [specversion, id, source, type, subject, time, datacontenttype, data]
+      properties:
+        specversion:
+          type: string
+          const: "1.0"
+        id:
+          type: string
+          format: uuid
+          description: Unique for its source. A redelivered event keeps its id.
+        source:
+          type: string
+          format: uri-reference
+        type:
+          type: string
+        subject:
+          type: string
+          format: uuid
+          description: The id of the order or subscription the event is about.
+        time:
+          type: string
+          format: date-time
+          description: >-
+            When the change was written. For subscription events this is when the outbox row was inserted, inside
+            the transaction that made the change.
+        datacontenttype:
+          type: string
+          const: application/json
+        data:
+          type: object
+        traceparent:
+          type: string
+          pattern: "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"
+          description: The W3C trace context of the change, from the CloudEvents distributed tracing extension.
+        tracestate:
+          type: string
+    OrderData:
+      type: object
+      description: The order as it was when the event happened.
+      required: [orderId, customerId, sku, qty]
+      properties:
+        orderId:
+          type: string
+          format: uuid
+        customerId:
+          type: string
+          minLength: 1
+          description: The customer to notify, matched against the subject of their access token.
+        sku:
+          type: string
+          minLength: 1
+        qty:
+          type: integer
+          minimum: 1
+    OrderRejectedData:
+      allOf:
+        - $ref: "#/components/schemas/OrderData"
+        - type: object
+          required: [reason]
+          properties:
+            reason:
+              type: string
+              enum: [out_of_stock]
+              description: More reasons may be added, and any reason is delivered.
+    OrderPlaced:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /order-pipeline
+            type:
+              const: order.placed
+            data:
+              $ref: "#/components/schemas/OrderData"
+    OrderConfirmed:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /order-pipeline
+            type:
+              const: order.confirmed
+            data:
+              $ref: "#/components/schemas/OrderData"
+    OrderRejected:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /order-pipeline
+            type:
+              const: order.rejected
+            data:
+              $ref: "#/components/schemas/OrderRejectedData"
+    SubscriptionCreated:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /notification-platform
+            type:
+              const: subscription.created
+            data:
+              type: object
+              required: [subscriptionId, userId, channel, topic, status]
+              properties:
+                subscriptionId:
+                  type: string
+                  format: uuid
+                userId:
+                  type: string
+                channel:
+                  type: string
+                  enum: [email, sms]
+                topic:
+                  type: string
+                  enum: [order.placed, order.confirmed, order.rejected]
+                status:
+                  type: string
+                  enum: [pending, active]
+                  description: Active when the customer already verified this address for another topic.
+    SubscriptionVerified:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /notification-platform
+            type:
+              const: subscription.verified
+            data:
+              $ref: "#/components/schemas/SubscriptionRef"
+    SubscriptionDeleted:
+      allOf:
+        - $ref: "#/components/schemas/CloudEvent"
+        - type: object
+          properties:
+            source:
+              const: /notification-platform
+            type:
+              const: subscription.deleted
+            data:
+              $ref: "#/components/schemas/SubscriptionRef"
+    SubscriptionRef:
+      type: object
+      required: [subscriptionId, userId]
+      properties:
+        subscriptionId:
+          type: string
+          format: uuid
+        userId:
+          type: string
