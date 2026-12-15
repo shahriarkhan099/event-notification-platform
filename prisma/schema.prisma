@@ -10,6 +10,8 @@ datasource db {
   provider = "postgresql"
 }
 
+// CHECK constraints live in the migrations, because Prisma does not model them.
+
 enum Channel {
   email
   sms
@@ -38,13 +40,19 @@ model Subscription {
 
 model Outbox {
   id          String    @id @default(uuid(7)) @db.Uuid
+  position    BigInt    @unique @default(autoincrement())
   aggregateId String    @map("aggregate_id")
   type        String
   payload     Json
   createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
   publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
+  parkedAt    DateTime? @map("parked_at") @db.Timestamptz(3)
+  lastError   String?   @map("last_error")
+  traceparent String?
+  tracestate  String?
 
-  @@index([publishedAt, id])
+  @@index([publishedAt, parkedAt, position])
+  @@index([aggregateId])
   @@map("outbox")
 }
 
