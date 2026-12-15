@@ -1,0 +1,462 @@
+openapi: 3.1.1
+info:
+  title: Notification API
+  version: 1.0.0
+  license:
+    name: MIT
+    identifier: MIT
+  description: |
+    Lets customers choose how they hear about their own orders. A subscription sends an email or SMS whenever one of
+    the caller's orders is placed, confirmed or rejected.
+
+    A new subscription starts `pending`, and a six digit code is sent to its address. Posting that code to
+    `/subscriptions/{id}/verification` makes it `active`, and only active subscriptions are notified. A code lasts
+    15 minutes and allows 5 guesses. Subscribing again to a pending subscription sends a new code, at most one a
+    minute. An address that the caller has already verified for another topic is active straight away.
+
+    Subscribing, verifying and unsubscribing are also published as events, described in asyncapi.yaml.
+
+    Errors are RFC 9457 problem details. Responses outside the health checks carry an `X-Request-Id` header, which
+    repeats the caller's own when it is safe to log.
+servers:
+  - url: /
+    description: Wherever the API runs, such as the stack's ApiUrl output or http://localhost:3002 locally.
+security:
+  - bearerAuth: []
+tags:
+  - name: Subscriptions
+    description: The caller's own subscriptions.
+  - name: Health
+    description: >-
+      Probes that need no token. The load balancer and ECS check liveness, so a database outage does not take every
+      task out of service at once. Readiness is for operators and dependency dashboards.
+paths:
+  /subscriptions:
+    post:
+      operationId: createSubscription
+      tags: [Subscriptions]
+      summary: Subscribe to an order event
+      description: >-
+        Subscribing again with the same channel, address and topic returns the existing subscription, and sends a new
+        code while it is still pending.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NewSubscription"
+      responses:
+        "201":
+          description: Subscribed. A pending subscription waits for its code.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Subscription"
+        "200":
+          description: Already subscribed. The existing subscription is returned.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Subscription"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/LimitReached"
+        "413":
+          $ref: "#/components/responses/ContentTooLarge"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+    get:
+      operationId: listSubscriptions
+      tags: [Subscriptions]
+      summary: List the caller's subscriptions
+      description: Pages are ordered by id. Follow `nextCursor` until it is null to read them all.
+      parameters:
+        - name: topic
+          in: query
+          description: Only subscriptions to this event.
+          schema:
+            $ref: "#/components/schemas/Topic"
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 50
+        - name: cursor
+          in: query
+          description: The `nextCursor` of the previous page.
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: A page of subscriptions.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SubscriptionPage"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+  /subscriptions/{id}:
+    parameters:
+      - $ref: "#/components/parameters/SubscriptionId"
+    delete:
+      operationId: deleteSubscription
+      tags: [Subscriptions]
+      summary: Unsubscribe
+      responses:
+        "204":
+          description: Unsubscribed. No more notifications are sent for it.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+  /subscriptions/{id}/verification:
+    parameters:
+      - $ref: "#/components/parameters/SubscriptionId"
+    post:
+      operationId: verifySubscription
+      tags: [Subscriptions]
+      summary: Verify a subscription with the code sent to its address
+      description: Verifying an active subscription again returns it unchanged.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Verification"
+      responses:
+        "200":
+          description: Verified. The subscription is active.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Subscription"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "410":
+          description: >-
+            No code is waiting. It expired, was guessed wrong 5 times, or could not be sent. Subscribing again sends a
+            new one.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        "413":
+          $ref: "#/components/responses/ContentTooLarge"
+        "422":
+          description: The code is wrong. Each wrong code uses one of the 5 guesses.
+          headers:
+            X-Request-Id:
+              $ref: "#/components/headers/RequestId"
+          content:
+            application/problem+json:
+              schema:
+                $ref: "#/components/schemas/Problem"
+        default:
+          $ref: "#/components/responses/UnexpectedError"
+  /health/live:
+    get:
+      operationId: checkLiveness
+      tags: [Health]
+      summary: Liveness probe
+      security: []
+      responses:
+        "200":
+          description: The process is serving requests.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+  /health/ready:
+    get:
+      operationId: checkReadiness
+      tags: [Health]
+      summary: Readiness probe
+      security: []
+      responses:
+        "200":
+          description: The database is reachable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+        "503":
+          description: The database is unreachable.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Health"
+components:
+  parameters:
+    SubscriptionId:
+      name: id
+      in: path
+      required: true
+      description: Anything other than one of the caller's subscription ids is answered with 404.
+      schema:
+        type: string
+        format: uuid
+  headers:
+    RequestId:
+      description: The caller's `X-Request-Id` when it is 1 to 128 word characters, dots, colons or dashes, else a new UUID.
+      required: true
+      schema:
+        type: string
+        pattern: "^[\\w.:-]{1,128}$"
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        An expiring access token for this API's audience, signed with RS256 or ES256 by the configured issuer. Its
+        subject is the customer, whose orders the subscriptions follow.
+  responses:
+    BadRequest:
+      description: The body is not JSON, or a field or query parameter is invalid.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+          examples:
+            invalidField:
+              summary: An invalid field
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: One or more fields are invalid.
+                errors:
+                  - detail: must be an E.164 phone number
+                    pointer: "#/address"
+            invalidParameter:
+              summary: An invalid query parameter
+              value:
+                type: about:blank
+                title: Bad Request
+                status: 400
+                detail: One or more fields are invalid.
+                errors:
+                  - detail: "Too big: expected number to be <=100"
+                    parameter: limit
+    Unauthorized:
+      description: The bearer token is missing, invalid or expired.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+        WWW-Authenticate:
+          description: '`Bearer`, with `error="invalid_token"` when a token was presented.'
+          required: true
+          schema:
+            type: string
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    NotFound:
+      description: No such subscription belongs to the caller. Another customer's subscription is reported the same way.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    LimitReached:
+      description: The caller already has as many subscriptions as one user may have. The limit is set per deployment.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    ContentTooLarge:
+      description: The body is larger than 16 KiB.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+    UnexpectedError:
+      description: The request failed on the server. What went wrong is logged, never returned.
+      headers:
+        X-Request-Id:
+          $ref: "#/components/headers/RequestId"
+      content:
+        application/problem+json:
+          schema:
+            $ref: "#/components/schemas/Problem"
+  schemas:
+    Topic:
+      type: string
+      enum: [order.placed, order.confirmed, order.rejected]
+      description: The order event that triggers a notification.
+    Channel:
+      type: string
+      enum: [email, sms]
+    NewSubscription:
+      oneOf:
+        - $ref: "#/components/schemas/NewEmailSubscription"
+        - $ref: "#/components/schemas/NewSmsSubscription"
+      discriminator:
+        propertyName: channel
+        mapping:
+          email: "#/components/schemas/NewEmailSubscription"
+          sms: "#/components/schemas/NewSmsSubscription"
+    NewEmailSubscription:
+      type: object
+      required: [channel, address, topic]
+      properties:
+        channel:
+          type: string
+          const: email
+        address:
+          type: string
+          format: email
+          maxLength: 254
+          description: Trimmed and lowercased.
+          examples: [ada@example.com]
+        topic:
+          $ref: "#/components/schemas/Topic"
+    NewSmsSubscription:
+      type: object
+      required: [channel, address, topic]
+      properties:
+        channel:
+          type: string
+          const: sms
+        address:
+          type: string
+          pattern: "^\\+[1-9]\\d{6,14}$"
+          description: An E.164 phone number.
+          examples: ["+447700900123"]
+        topic:
+          $ref: "#/components/schemas/Topic"
+    Subscription:
+      type: object
+      required: [id, userId, channel, address, topic, status, createdAt]
+      properties:
+        id:
+          type: string
+          format: uuid
+        userId:
+          type: string
+          description: The subject of the token that subscribed.
+        channel:
+          $ref: "#/components/schemas/Channel"
+        address:
+          type: string
+        topic:
+          $ref: "#/components/schemas/Topic"
+        status:
+          type: string
+          enum: [pending, active]
+          description: Only active subscriptions are notified.
+        createdAt:
+          type: string
+          format: date-time
+    Verification:
+      type: object
+      required: [code]
+      properties:
+        code:
+          type: string
+          pattern: "^\\d{6}$"
+          examples: ["042917"]
+    SubscriptionPage:
+      type: object
+      required: [items, nextCursor]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: "#/components/schemas/Subscription"
+        nextCursor:
+          type: [string, "null"]
+          format: uuid
+          description: The `cursor` for the next page, or null on the last one.
+    Problem:
+      type: object
+      description: RFC 9457 problem details. The status code identifies the problem, so `type` is about:blank.
+      required: [type, title, status]
+      properties:
+        type:
+          type: string
+          format: uri-reference
+        title:
+          type: string
+          description: The status text.
+        status:
+          type: integer
+          minimum: 400
+          maximum: 599
+        detail:
+          type: string
+          description: What went wrong with this request.
+        errors:
+          type: array
+          description: Every invalid field and query parameter.
+          items:
+            $ref: "#/components/schemas/InvalidField"
+    InvalidField:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          type: string
+        pointer:
+          type: string
+          description: A JSON Pointer to the field in the body, in URI fragment form.
+          examples: ["#/address"]
+        parameter:
+          type: string
+          examples: [limit]
+      oneOf:
+        - required: [pointer]
+        - required: [parameter]
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, unavailable]
