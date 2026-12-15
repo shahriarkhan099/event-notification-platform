@@ -1,14 +1,14 @@
 services:
   postgres:
-    image: postgres:16
+    image: postgres:17
     environment:
       POSTGRES_USER: app
       POSTGRES_PASSWORD: app
-      POSTGRES_DB: notifications
+      POSTGRES_DB: notifications_test
     ports:
       - "54330:5432"
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U app -d notifications"]
+      test: ["CMD-SHELL", "pg_isready -U app -d notifications_test"]
       interval: 5s
       timeout: 3s
       retries: 10
