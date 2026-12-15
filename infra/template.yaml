@@ -1,6 +1,8 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Order notification delivery (Kafka -> EventBridge Pipe -> SQS FIFO -> Lambda -> SNS).
+Description: >-
+  Order notification delivery (Kafka -> EventBridge Pipe -> SQS FIFO -> Lambda -> SNS), and the subscription API with
+  its outbox relay on ECS Fargate.
 
 Parameters:
   KafkaBootstrapServer:
@@ -12,11 +14,17 @@ Parameters:
   DatabaseSecretArn:
     Type: String
     Description: Secrets Manager secret whose JSON has the Postgres connection string under "url".
+  DatabaseCaFile:
+    Type: String
+    Default: ""
+    Description: >-
+      Path inside the runtime image of the CA bundle that signed the Postgres certificate. Leave empty when a public CA
+      signed it, such as for RDS Proxy. The Lambda function trusts the RDS CAs through the runtime's own bundle.
   SubnetIds:
     Type: List<AWS::EC2::Subnet::Id>
     Description: >-
-      Private subnets for the function and the pipe. They reach Postgres, the Kafka brokers and, when rate limiting
-      is on, Redis, through a NAT gateway or the matching VPC endpoints.
+      Private subnets for the function, the pipe and the ECS tasks. They reach Postgres, the Kafka brokers, the
+      identity provider and, when rate limiting is on, Redis, through a NAT gateway or the matching VPC endpoints.
   SecurityGroupIds:
     Type: List<AWS::EC2::SecurityGroup::Id>
     Description: Groups that Postgres, Kafka and Redis already admit.
@@ -39,6 +47,52 @@ Parameters:
     Description: >-
       ARM64 AWS Distro for OpenTelemetry Node.js layer for this region, which exports the function's traces to X-Ray.
       Leave empty to run without it.
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+  PublicSubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: Subnets for the internet-facing load balancer.
+  CertificateArn:
+    Type: String
+    Description: ACM certificate for ApiDomainName.
+  ApiDomainName:
+    Type: String
+    Description: The API's host name, which the certificate covers and which points at the load balancer.
+  ImageUri:
+    Type: String
+    Description: Runtime image of this release in ECR, built with --target runtime --platform linux/arm64.
+  AuthIssuer:
+    Type: String
+    Description: Issuer of the access tokens the API accepts.
+  AuthAudience:
+    Type: String
+    Default: notification-api
+  AuthJwksUrl:
+    Type: String
+    AllowedPattern: ^https://.+
+    Description: Where the identity provider publishes its signing keys.
+  VerificationSecretArn:
+    Type: String
+    Description: Secrets Manager secret with at least 32 random characters under "secret", which keys code hashes.
+  KafkaBrokers:
+    Type: String
+    Description: Comma separated brokers the outbox relay publishes to.
+  RelayKafkaSecretArn:
+    Type: String
+    Description: Secrets Manager secret with the SASL/SCRAM-SHA-512 "username" and "password" of the outbox relay.
+  ApiMinTasks:
+    Type: Number
+    Default: 2
+    MinValue: 1
+  ApiMaxTasks:
+    Type: Number
+    Default: 6
+    MinValue: 1
+    Description: Each task holds up to 10 database connections.
+  CollectorImage:
+    Type: String
+    Default: public.ecr.aws/aws-observability/aws-otel-collector:v0.51.0@sha256:955e240b27d7fd3c7995fd937db4b963975948eb553f656d8c37a564e5b5e07d
+    Description: OpenTelemetry collector that forwards traces to X-Ray and metrics to CloudWatch, pinned by digest.
   AlarmEmail:
     Type: String
     Default: ""
@@ -47,6 +101,7 @@ Parameters:
 Conditions:
   HasRedis: !Not [!Equals [!Ref RedisSecretArn, ""]]
   HasAdotLayer: !Not [!Equals [!Ref AdotLambdaLayerArn, ""]]
+  HasDatabaseCaFile: !Not [!Equals [!Ref DatabaseCaFile, ""]]
   HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
 
 Resources:
@@ -379,7 +434,559 @@ Resources:
       AlarmActions: [!Ref AlarmTopic]
       OKActions: [!Ref AlarmTopic]
 
+  Cluster:
+    Type: AWS::ECS::Cluster
+    Properties:
+      ClusterName: !Ref AWS::StackName
+      ClusterSettings:
+        - Name: containerInsights
+          Value: enhanced
+
+  ContainerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}
+      RetentionInDays: 30
+
+  MetricsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ecs/${AWS::StackName}/metrics
+      RetentionInDays: 30
+
+  # The collector only listens inside the task, where the services send OTLP to it. Only the metrics declared here
+  # become CloudWatch metrics, each with the service name as a dimension, which is what the outbox alarms select on.
+  CollectorConfig:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub /${AWS::StackName}/otel-collector
+      Type: String
+      Value: !Sub |
+        receivers:
+          otlp:
+            protocols:
+              http:
+                endpoint: 127.0.0.1:4318
+        processors:
+          batch: {}
+        exporters:
+          awsxray: {}
+          awsemf:
+            namespace: NotificationPlatform
+            log_group_name: ${MetricsLogGroup}
+            resource_to_telemetry_conversion:
+              enabled: true
+            dimension_rollup_option: NoDimensionRollup
+            metric_declarations:
+              - dimensions: [[service.name]]
+                metric_name_selectors: ["^outbox\\."]
+              - dimensions: [[service.name, http.route], [service.name]]
+                metric_name_selectors: ["^http\\.server\\.request\\.duration$"]
+        service:
+          pipelines:
+            traces:
+              receivers: [otlp]
+              processors: [batch]
+              exporters: [awsxray]
+            metrics:
+              receivers: [otlp]
+              processors: [batch]
+              exporters: [awsemf]
+
+  # Each task family has its own execution role, which can read only the secrets that family is given.
+  ApiExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: api-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DatabaseSecretArn
+                  - !Ref VerificationSecretArn
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectorConfig}
+
+  RelayExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: relay-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref DatabaseSecretArn
+                  - !Ref RelayKafkaSecretArn
+              - Effect: Allow
+                Action: ssm:GetParameters
+                Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectorConfig}
+
+  TelemetryPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      Description: Lets the collector sidecar send traces to X-Ray and metrics to the metrics log group.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - xray:PutTraceSegments
+              - xray:PutTelemetryRecords
+            Resource: "*"
+          - Effect: Allow
+            Action:
+              - logs:CreateLogStream
+              - logs:DescribeLogStreams
+              - logs:PutLogEvents
+            Resource: !GetAtt MetricsLogGroup.Arn
+
+  ApiTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Ref TelemetryPolicy
+      Policies:
+        - PolicyName: send-verification-codes
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref FanoutTopic
+
+  RelayTaskRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Ref TelemetryPolicy
+
+  LoadBalancerSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Public HTTPS to the API load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+
+  ApiSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: API tasks, reachable only through the load balancer
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 3002
+          ToPort: 3002
+          SourceSecurityGroupId: !Ref LoadBalancerSecurityGroup
+
+  LoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Type: application
+      Scheme: internet-facing
+      Subnets: !Ref PublicSubnetIds
+      SecurityGroups:
+        - !Ref LoadBalancerSecurityGroup
+      LoadBalancerAttributes:
+        - Key: routing.http.drop_invalid_header_fields.enabled
+          Value: "true"
+
+  # Liveness rather than readiness: a database outage would otherwise take every task out of the target group at
+  # once, and the load balancer would then fail open to all of them anyway. Requests during an outage get a 500.
+  ApiTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      VpcId: !Ref VpcId
+      TargetType: ip
+      Protocol: HTTP
+      Port: 3002
+      HealthCheckPath: /health/live
+      HealthCheckIntervalSeconds: 15
+      HealthyThresholdCount: 2
+      UnhealthyThresholdCount: 3
+      TargetGroupAttributes:
+        - Key: deregistration_delay.timeout_seconds
+          Value: "30"
+
+  HttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      SslPolicy: ELBSecurityPolicy-TLS13-1-2-2021-06
+      Certificates:
+        - CertificateArn: !Ref CertificateArn
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  HttpRedirectListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref LoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
+
+  # The collector sidecars keep a writable root filesystem; the service containers do not need one.
+  ApiTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-api
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "512"
+      Memory: "1024"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt ApiExecutionRole.Arn
+      TaskRoleArn: !GetAtt ApiTaskRole.Arn
+      ContainerDefinitions:
+        - Name: api
+          Image: !Ref ImageUri
+          Essential: true
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            InitProcessEnabled: true
+          PortMappings:
+            - ContainerPort: 3002
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: AUTH_ISSUER
+              Value: !Ref AuthIssuer
+            - Name: AUTH_AUDIENCE
+              Value: !Ref AuthAudience
+            - Name: AUTH_JWKS_URL
+              Value: !Ref AuthJwksUrl
+            - Name: SNS_TOPIC_ARN
+              Value: !Ref FanoutTopic
+            - Name: OTEL_EXPORTER_OTLP_ENDPOINT
+              Value: http://127.0.0.1:4318
+            - !If
+              - HasDatabaseCaFile
+              - Name: DATABASE_CA_FILE
+                Value: !Ref DatabaseCaFile
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Sub "${DatabaseSecretArn}:url::"
+            - Name: VERIFICATION_SECRET
+              ValueFrom: !Sub "${VerificationSecretArn}:secret::"
+          HealthCheck:
+            Command:
+              - CMD
+              - /nodejs/bin/node
+              - -e
+              - "fetch('http://127.0.0.1:3002/health/live').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"
+            Interval: 30
+            Timeout: 5
+            Retries: 3
+            StartPeriod: 15
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: api
+              mode: non-blocking
+        - Name: otel-collector
+          Image: !Ref CollectorImage
+          Essential: false
+          Secrets:
+            - Name: AOT_CONFIG_CONTENT
+              ValueFrom: !Ref CollectorConfig
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: otel
+              mode: non-blocking
+
+  ApiService:
+    Type: AWS::ECS::Service
+    DependsOn: HttpsListener
+    Properties:
+      ServiceName: api
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref ApiTaskDefinition
+      LaunchType: FARGATE
+      PropagateTags: SERVICE
+      HealthCheckGracePeriodSeconds: 30
+      AvailabilityZoneRebalancing: ENABLED
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 100
+        MaximumPercent: 200
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: !Split
+            - ","
+            - !Join [",", [!Join [",", !Ref SecurityGroupIds], !Ref ApiSecurityGroup]]
+      LoadBalancers:
+        - ContainerName: api
+          ContainerPort: 3002
+          TargetGroupArn: !Ref ApiTargetGroup
+
+  # The service leaves its task count to this target, so a stack update never resets a scaled-out service.
+  ApiScalableTarget:
+    Type: AWS::ApplicationAutoScaling::ScalableTarget
+    Properties:
+      ServiceNamespace: ecs
+      ScalableDimension: ecs:service:DesiredCount
+      ResourceId: !Sub service/${Cluster}/${ApiService.Name}
+      MinCapacity: !Ref ApiMinTasks
+      MaxCapacity: !Ref ApiMaxTasks
+
+  ApiCpuScaling:
+    Type: AWS::ApplicationAutoScaling::ScalingPolicy
+    Properties:
+      PolicyName: cpu
+      PolicyType: TargetTrackingScaling
+      ScalingTargetId: !Ref ApiScalableTarget
+      TargetTrackingScalingPolicyConfiguration:
+        PredefinedMetricSpecification:
+          PredefinedMetricType: ECSServiceAverageCPUUtilization
+        TargetValue: 60
+        ScaleInCooldown: 300
+        ScaleOutCooldown: 60
+
+  ApiErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-api-5xx
+      AlarmDescription: The API answered with server errors in three of the last five minutes.
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !GetAtt LoadBalancer.LoadBalancerFullName
+        - Name: TargetGroup
+          Value: !GetAtt ApiTargetGroup.TargetGroupFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  RelayTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-outbox-relay
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt RelayExecutionRole.Arn
+      TaskRoleArn: !GetAtt RelayTaskRole.Arn
+      ContainerDefinitions:
+        - Name: outbox-relay
+          Image: !Ref ImageUri
+          Command:
+            - dist/bin/outbox-relay.mjs
+          Essential: true
+          ReadonlyRootFilesystem: true
+          LinuxParameters:
+            InitProcessEnabled: true
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - Name: KAFKA_BROKERS
+              Value: !Ref KafkaBrokers
+            - Name: OTEL_EXPORTER_OTLP_ENDPOINT
+              Value: http://127.0.0.1:4318
+            - !If
+              - HasDatabaseCaFile
+              - Name: DATABASE_CA_FILE
+                Value: !Ref DatabaseCaFile
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Sub "${DatabaseSecretArn}:url::"
+            - Name: KAFKA_SASL_USERNAME
+              ValueFrom: !Sub "${RelayKafkaSecretArn}:username::"
+            - Name: KAFKA_SASL_PASSWORD
+              ValueFrom: !Sub "${RelayKafkaSecretArn}:password::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: outbox-relay
+              mode: non-blocking
+        - Name: otel-collector
+          Image: !Ref CollectorImage
+          Essential: false
+          Secrets:
+            - Name: AOT_CONFIG_CONTENT
+              ValueFrom: !Ref CollectorConfig
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: otel
+              mode: non-blocking
+
+  # A single relay publishes each subscription's events in the order they were written, so a deployment stops the
+  # old task before it starts the new one. Events wait in the outbox meanwhile.
+  RelayService:
+    Type: AWS::ECS::Service
+    Properties:
+      ServiceName: outbox-relay
+      Cluster: !Ref Cluster
+      TaskDefinition: !Ref RelayTaskDefinition
+      LaunchType: FARGATE
+      DesiredCount: 1
+      PropagateTags: SERVICE
+      DeploymentConfiguration:
+        MinimumHealthyPercent: 0
+        MaximumPercent: 100
+        DeploymentCircuitBreaker:
+          Enable: true
+          Rollback: true
+      NetworkConfiguration:
+        AwsvpcConfiguration:
+          AssignPublicIp: DISABLED
+          Subnets: !Ref SubnetIds
+          SecurityGroups: !Ref SecurityGroupIds
+
+  # The gauge stops arriving when the relay or its collector is down, which counts as breaching.
+  OutboxAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-outbox-behind
+      AlarmDescription: >-
+        The oldest unpublished subscription event is more than five minutes old, or the relay has stopped reporting.
+      Namespace: NotificationPlatform
+      MetricName: outbox.oldest_unpublished.age
+      Dimensions:
+        - Name: service.name
+          Value: notification-outbox-relay
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      DatapointsToAlarm: 3
+      Threshold: 300
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: breaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  OutboxParkedAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-outbox-parked
+      AlarmDescription: >-
+        The broker refused an outbox event as unpublishable. It is parked with its error, and later events of the same
+        subscription wait behind it until it is fixed and requeued.
+      Namespace: NotificationPlatform
+      MetricName: outbox.parked
+      Dimensions:
+        - Name: service.name
+          Value: notification-outbox-relay
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
 Outputs:
+  ApiUrl:
+    Description: Point ApiDomainName at LoadBalancerDnsName with an alias record; the certificate covers only that name.
+    Value: !Sub https://${ApiDomainName}
+  LoadBalancerDnsName:
+    Value: !GetAtt LoadBalancer.DNSName
+  LoadBalancerHostedZoneId:
+    Value: !GetAtt LoadBalancer.CanonicalHostedZoneID
+  ClusterName:
+    Value: !Ref Cluster
+  ApiServiceName:
+    Value: !GetAtt ApiService.Name
+  RelayServiceName:
+    Value: !GetAtt RelayService.Name
   DeliveryQueueUrl:
     Value: !Ref DeliveryQueue
   DeadLetterQueueUrl:
