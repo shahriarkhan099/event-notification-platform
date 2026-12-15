@@ -66,6 +66,9 @@ Parameters:
   ImageUri:
     Type: String
     Description: Runtime image of this release in ECR, built with --target runtime --platform linux/arm64.
+  MigrationImageUri:
+    Type: String
+    Description: Migration image of the same release, built with --target migrate --platform linux/arm64.
   AuthIssuer:
     Type: String
     Description: Issuer of the access tokens the API accepts.
@@ -295,7 +298,9 @@ Resources:
           - Sid: AlarmPublishers
             Effect: Allow
             Principal:
-              Service: cloudwatch.amazonaws.com
+              Service:
+                - cloudwatch.amazonaws.com
+                - events.amazonaws.com
             Action:
               - kms:Decrypt
               - kms:GenerateDataKey*
@@ -324,6 +329,15 @@ Resources:
             Condition:
               ArnLike:
                 aws:SourceArn: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*
+          - Sid: FailedTasks
+            Effect: Allow
+            Principal:
+              Service: events.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !GetAtt FailedTaskRule.Arn
 
   AlarmEmailSubscription:
     Type: AWS::SNS::Subscription
@@ -556,6 +570,54 @@ Resources:
               - Effect: Allow
                 Action: ssm:GetParameters
                 Resource: !Sub arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter${CollectorConfig}
+
+  MigrationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: migration-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
+
+  PruneExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: ecs-tasks.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      ManagedPolicyArns:
+        - !Sub arn:${AWS::Partition}:iam::aws:policy/service-role/AmazonECSTaskExecutionRolePolicy
+      Policies:
+        - PolicyName: prune-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref DatabaseSecretArn
 
   TelemetryPolicy:
     Type: AWS::IAM::ManagedPolicy
@@ -1027,6 +1089,151 @@ Resources:
       AlarmActions: [!Ref AlarmTopic]
       OKActions: [!Ref AlarmTopic]
 
+  MigrationTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-migrate
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt MigrationExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: migrate
+          Image: !Ref MigrationImageUri
+          Essential: true
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Sub "${DatabaseSecretArn}:url::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: migrate
+
+  PruneTaskDefinition:
+    Type: AWS::ECS::TaskDefinition
+    Properties:
+      Family: !Sub ${AWS::StackName}-prune
+      RequiresCompatibilities:
+        - FARGATE
+      NetworkMode: awsvpc
+      Cpu: "256"
+      Memory: "512"
+      RuntimePlatform:
+        CpuArchitecture: ARM64
+        OperatingSystemFamily: LINUX
+      ExecutionRoleArn: !GetAtt PruneExecutionRole.Arn
+      ContainerDefinitions:
+        - Name: prune
+          Image: !Ref ImageUri
+          Command:
+            - dist/bin/prune.mjs
+          Essential: true
+          ReadonlyRootFilesystem: true
+          Environment:
+            - Name: NODE_ENV
+              Value: production
+            - !If
+              - HasDatabaseCaFile
+              - Name: DATABASE_CA_FILE
+                Value: !Ref DatabaseCaFile
+              - !Ref AWS::NoValue
+          Secrets:
+            - Name: DATABASE_URL
+              ValueFrom: !Sub "${DatabaseSecretArn}:url::"
+          LogConfiguration:
+            LogDriver: awslogs
+            Options:
+              awslogs-group: !Ref ContainerLogGroup
+              awslogs-region: !Ref AWS::Region
+              awslogs-stream-prefix: prune
+
+  PruneSchedulerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: scheduler.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: run-prune
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: ecs:RunTask
+                Resource: !Ref PruneTaskDefinition
+                Condition:
+                  ArnEquals:
+                    ecs:cluster: !GetAtt Cluster.Arn
+              - Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt PruneExecutionRole.Arn
+
+  PruneSchedule:
+    Type: AWS::Scheduler::Schedule
+    Properties:
+      Name: !Sub ${AWS::StackName}-prune
+      Description: Deletes published outbox rows and delivery records past their retention.
+      ScheduleExpression: cron(30 3 * * ? *)
+      ScheduleExpressionTimezone: UTC
+      FlexibleTimeWindow:
+        Mode: "OFF"
+      Target:
+        Arn: !GetAtt Cluster.Arn
+        RoleArn: !GetAtt PruneSchedulerRole.Arn
+        RetryPolicy:
+          MaximumRetryAttempts: 2
+        EcsParameters:
+          TaskDefinitionArn: !Ref PruneTaskDefinition
+          LaunchType: FARGATE
+          NetworkConfiguration:
+            AwsvpcConfiguration:
+              AssignPublicIp: DISABLED
+              Subnets: !Ref SubnetIds
+              SecurityGroups: !Ref SecurityGroupIds
+
+  # Prune and migration tasks run unattended, so a non-zero exit or a task that never started goes to the alarm topic.
+  FailedTaskRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Description: A prune or migration task stopped without succeeding.
+      EventPattern:
+        source: [aws.ecs]
+        detail-type: [ECS Task State Change]
+        detail:
+          clusterArn: [!GetAtt Cluster.Arn]
+          lastStatus: [STOPPED]
+          group:
+            - !Sub family:${AWS::StackName}-prune
+            - !Sub family:${AWS::StackName}-migrate
+          $or:
+            - containers:
+                exitCode:
+                  - anything-but: 0
+            - stopCode: [TaskFailedToStart]
+      Targets:
+        - Id: alarm-topic
+          Arn: !Ref AlarmTopic
+          InputTransformer:
+            InputPathsMap:
+              group: $.detail.group
+              reason: $.detail.stoppedReason
+              task: $.detail.taskArn
+            InputTemplate: '"Task <task> of <group> stopped without succeeding: <reason>"'
+
 Outputs:
   ApiUrl:
     Description: Point ApiDomainName at LoadBalancerDnsName with an alias record; the certificate covers only that name.
@@ -1041,6 +1248,13 @@ Outputs:
     Value: !GetAtt ApiService.Name
   RelayServiceName:
     Value: !GetAtt RelayService.Name
+  MigrationTaskDefinitionArn:
+    Value: !Ref MigrationTaskDefinition
+  PrivateSubnetIds:
+    Description: Where one-off tasks such as the migration run.
+    Value: !Join [",", !Ref SubnetIds]
+  TaskSecurityGroupIds:
+    Value: !Join [",", !Ref SecurityGroupIds]
   DeliveryQueueUrl:
     Value: !Ref DeliveryQueue
   DeadLetterQueueUrl:
