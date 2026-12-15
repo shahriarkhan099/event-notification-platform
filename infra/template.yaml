@@ -1,53 +1,220 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Transform: AWS::Serverless-2016-10-31
-Description: Notification delivery. Express and Redis stay outside this stack.
+Description: Order notification delivery (Kafka -> EventBridge Pipe -> SQS FIFO -> Lambda -> SNS).
 
+Parameters:
+  KafkaBootstrapServer:
+    Type: String
+    Description: One broker as host:port. The pipe discovers the rest of the cluster from it.
+  KafkaSecretArn:
+    Type: String
+    Description: Secrets Manager secret with the SASL/SCRAM-SHA-512 "username" and "password" for the pipe.
+  DatabaseSecretArn:
+    Type: String
+    Description: Secrets Manager secret whose JSON has the Postgres connection string under "url".
+  SubnetIds:
+    Type: List<AWS::EC2::Subnet::Id>
+    Description: >-
+      Private subnets for the function and the pipe. They reach Postgres, the Kafka brokers and, when rate limiting
+      is on, Redis, through a NAT gateway or the matching VPC endpoints.
+  SecurityGroupIds:
+    Type: List<AWS::EC2::SecurityGroup::Id>
+    Description: Groups that Postgres, Kafka and Redis already admit.
+  RedisSecretArn:
+    Type: String
+    Default: ""
+    Description: Secrets Manager secret with the Redis URL under "url". Leave empty to disable rate limiting.
+  DeliveryRateLimit:
+    Type: String
+    Default: ""
+    Description: Notifications per subscription per hour. Requires RedisSecretArn.
+  MaxConcurrency:
+    Type: Number
+    Default: 10
+    MinValue: 2
+    Description: Caps concurrent invocations so the database connection count stays bounded.
+  AdotLambdaLayerArn:
+    Type: String
+    Default: ""
+    Description: >-
+      ARM64 AWS Distro for OpenTelemetry Node.js layer for this region, which exports the function's traces to X-Ray.
+      Leave empty to run without it.
+Conditions:
+  HasRedis: !Not [!Equals [!Ref RedisSecretArn, ""]]
+  HasAdotLayer: !Not [!Equals [!Ref AdotLambdaLayerArn, ""]]
 Resources:
   FanoutTopic:
     Type: AWS::SNS::Topic
     Properties:
-      TopicName: notification-fanout
+      TopicName: !Sub ${AWS::StackName}-fanout
+      KmsMasterKeyId: alias/aws/sns
 
-  DeliveryDeadLetter:
+  DeliveryDeadLetterQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: notification-delivery-dlq
+      QueueName: !Sub ${AWS::StackName}-delivery-dlq.fifo
+      FifoQueue: true
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
 
+  # One message group per order keeps each order's events in order. Kafka redelivers whole batches, and the
+  # content-based deduplication drops a repeat sent within five minutes.
+  # The visibility timeout outlasts DELIVERY_LEASE_SECONDS, so a redelivered event finds the earlier claims expired
+  # instead of spending a receive on deliveries that are still leased.
   DeliveryQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: notification-delivery
+      QueueName: !Sub ${AWS::StackName}-delivery.fifo
+      FifoQueue: true
+      ContentBasedDeduplication: true
+      DeduplicationScope: messageGroup
+      FifoThroughputLimit: perMessageGroupId
+      VisibilityTimeout: 180
+      SqsManagedSseEnabled: true
       RedrivePolicy:
-        deadLetterTargetArn: !GetAtt DeliveryDeadLetter.Arn
+        deadLetterTargetArn: !GetAtt DeliveryDeadLetterQueue.Arn
         maxReceiveCount: 5
 
+  OrdersPipeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: pipes.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: orders-pipe
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: secretsmanager:GetSecretValue
+                Resource: !Ref KafkaSecretArn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt DeliveryQueue.Arn
+              - Effect: Allow
+                Action:
+                  - ec2:CreateNetworkInterface
+                  - ec2:DeleteNetworkInterface
+                  - ec2:DescribeNetworkInterfaces
+                  - ec2:DescribeSecurityGroups
+                  - ec2:DescribeSubnets
+                  - ec2:DescribeVpcs
+                Resource: "*"
+
+  # The CloudEvent is the Kafka record value; the filter drops other event types before they cost an invocation.
+  # A new pipe starts at the newest record, so a first deployment does not notify customers about old orders.
+  OrdersPipe:
+    Type: AWS::Pipes::Pipe
+    Properties:
+      Name: !Sub ${AWS::StackName}-orders
+      RoleArn: !GetAtt OrdersPipeRole.Arn
+      Source: !Sub smk://${KafkaBootstrapServer}
+      SourceParameters:
+        SelfManagedKafkaParameters:
+          TopicName: orders.events
+          ConsumerGroupID: !Sub ${AWS::StackName}-notification-delivery
+          StartingPosition: LATEST
+          BatchSize: 10
+          MaximumBatchingWindowInSeconds: 1
+          Credentials:
+            SaslScram512Auth: !Ref KafkaSecretArn
+          Vpc:
+            Subnets: !Ref SubnetIds
+            SecurityGroup: !Ref SecurityGroupIds
+        FilterCriteria:
+          Filters:
+            - Pattern: '{"value":{"type":["order.placed","order.confirmed","order.rejected"]}}'
+      Target: !GetAtt DeliveryQueue.Arn
+      TargetParameters:
+        InputTemplate: "<$.value>"
+        SqsQueueParameters:
+          MessageGroupId: $.value.data.orderId
+
+  DeliveryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /aws/lambda/${AWS::StackName}-delivery
+      RetentionInDays: 30
+
+  # Timeout (30 s) < DELIVERY_LEASE_SECONDS (150) <= the queue's visibility timeout (180).
+  # A 5 s send deadline lets one invocation work through a customer's 20 subscriptions, 8 at a time, within the timeout.
   DeliveryFunction:
     Type: AWS::Serverless::Function
     Metadata:
       BuildMethod: esbuild
       BuildProperties:
-        Target: es2022
+        Format: esm
+        Target: node24
         Sourcemap: true
+        OutExtension:
+          - .js=.mjs
+        Banner:
+          - js=import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);
         EntryPoints:
-          - src/interfaces/lambda/entry.ts
-        External:
-          - "@prisma/client"
-          - ".prisma/client"
+          - src/bootstrap/lambda.ts
     Properties:
-      FunctionName: notification-delivery
-      Runtime: nodejs22.x
-      Handler: entry.handler
+      FunctionName: !Sub ${AWS::StackName}-delivery
+      CodeUri: ../
+      Handler: lambda.handler
+      Runtime: nodejs24.x
+      Architectures:
+        - arm64
+      MemorySize: 512
       Timeout: 30
+      Tracing: !If [HasAdotLayer, Active, PassThrough]
+      Layers: !If [HasAdotLayer, [!Ref AdotLambdaLayerArn], !Ref AWS::NoValue]
+      LoggingConfig:
+        LogGroup: !Ref DeliveryLogGroup
+      VpcConfig:
+        SubnetIds: !Ref SubnetIds
+        SecurityGroupIds: !Ref SecurityGroupIds
       Environment:
         Variables:
+          NODE_ENV: production
+          NODE_OPTIONS: --enable-source-maps
+          # The runtime ships the Amazon RDS CAs here but no longer trusts them by default.
+          NODE_EXTRA_CA_CERTS: /var/runtime/ca-cert.pem
+          AWS_LAMBDA_EXEC_WRAPPER: !If [HasAdotLayer, /opt/otel-handler, !Ref AWS::NoValue]
+          DATABASE_SECRET_ARN: !Ref DatabaseSecretArn
+          DATABASE_POOL_MAX: "2"
           SNS_TOPIC_ARN: !Ref FanoutTopic
+          DELIVERY_LEASE_SECONDS: "150"
+          DELIVERY_SEND_TIMEOUT_MS: "5000"
+          REDIS_SECRET_ARN: !Ref RedisSecretArn
+          DELIVERY_RATE_LIMIT: !Ref DeliveryRateLimit
       Policies:
         - SNSPublishMessagePolicy:
             TopicName: !GetAtt FanoutTopic.TopicName
+        - AWSSecretsManagerGetSecretValuePolicy:
+            SecretArn: !Ref DatabaseSecretArn
+        - !If
+          - HasRedis
+          - AWSSecretsManagerGetSecretValuePolicy:
+              SecretArn: !Ref RedisSecretArn
+          - !Ref AWS::NoValue
       Events:
-        Delivery:
+        Orders:
           Type: SQS
           Properties:
             Queue: !GetAtt DeliveryQueue.Arn
+            BatchSize: 10
             FunctionResponseTypes:
               - ReportBatchItemFailures
+            ScalingConfig:
+              MaximumConcurrency: !Ref MaxConcurrency
+
+Outputs:
+  DeliveryQueueUrl:
+    Value: !Ref DeliveryQueue
+  DeadLetterQueueUrl:
+    Value: !Ref DeliveryDeadLetterQueue
+  FanoutTopicArn:
+    Value: !Ref FanoutTopic
