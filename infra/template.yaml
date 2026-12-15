@@ -39,9 +39,16 @@ Parameters:
     Description: >-
       ARM64 AWS Distro for OpenTelemetry Node.js layer for this region, which exports the function's traces to X-Ray.
       Leave empty to run without it.
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Subscribed to the alarm topic when set. The address has to confirm the subscription.
+
 Conditions:
   HasRedis: !Not [!Equals [!Ref RedisSecretArn, ""]]
   HasAdotLayer: !Not [!Equals [!Ref AdotLambdaLayerArn, ""]]
+  HasAlarmEmail: !Not [!Equals [!Ref AlarmEmail, ""]]
+
 Resources:
   FanoutTopic:
     Type: AWS::SNS::Topic
@@ -211,6 +218,167 @@ Resources:
             ScalingConfig:
               MaximumConcurrency: !Ref MaxConcurrency
 
+  AlarmKey:
+    Type: AWS::KMS::Key
+    Properties:
+      Description: Encrypts the alarm topic.
+      EnableKeyRotation: true
+      KeyPolicy:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AccountAdministration
+            Effect: Allow
+            Principal:
+              AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
+            Action: kms:*
+            Resource: "*"
+          - Sid: AlarmPublishers
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey*
+            Resource: "*"
+
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub ${AWS::StackName}-alarms
+      KmsMasterKeyId: !Ref AlarmKey
+
+  AlarmTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Properties:
+      Topics:
+        - !Ref AlarmTopic
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: StackAlarms
+            Effect: Allow
+            Principal:
+              Service: cloudwatch.amazonaws.com
+            Action: sns:Publish
+            Resource: !Ref AlarmTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:${AWS::StackName}-*
+
+  AlarmEmailSubscription:
+    Type: AWS::SNS::Subscription
+    Condition: HasAlarmEmail
+    Properties:
+      TopicArn: !Ref AlarmTopic
+      Protocol: email
+      Endpoint: !Ref AlarmEmail
+
+  DeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-delivery-dlq-not-empty
+      AlarmDescription: Order events failed delivery five times and are waiting in the dead-letter queue.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeliveryDeadLetterQueue.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  DeliveryQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-delivery-queue-behind
+      AlarmDescription: >-
+        An order event has waited more than ten minutes for delivery. The function is failing, throttled, or held
+        back behind a failing event of the same order.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt DeliveryQueue.QueueName
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 5
+      Threshold: 600
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  DeliveryErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-delivery-function-errors
+      AlarmDescription: >-
+        The delivery function crashed or timed out. A failed delivery is reported per message and does not count here.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref DeliveryFunction
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  AbandonedDeliveryAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-deliveries-abandoned
+      AlarmDescription: >-
+        A notification failed DELIVERY_MAX_ATTEMPTS times and will not be retried. Its delivery row is marked failed
+        with the last error.
+      Namespace: NotificationPlatform
+      MetricName: notification.deliveries
+      Dimensions:
+        - Name: service
+          Value: notification-delivery
+        - Name: outcome
+          Value: abandoned
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
+  LostLeaseAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ${AWS::StackName}-delivery-leases-lost
+      AlarmDescription: >-
+        A worker finished a send after its lease expired and another worker had claimed the delivery, so the
+        notification may have gone out twice. The lease is too short for how long sends take.
+      Namespace: NotificationPlatform
+      MetricName: notification.deliveries
+      Dimensions:
+        - Name: service
+          Value: notification-delivery
+        - Name: outcome
+          Value: lease_lost
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 0
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref AlarmTopic]
+      OKActions: [!Ref AlarmTopic]
+
 Outputs:
   DeliveryQueueUrl:
     Value: !Ref DeliveryQueue
@@ -218,3 +386,5 @@ Outputs:
     Value: !Ref DeliveryDeadLetterQueue
   FanoutTopicArn:
     Value: !Ref FanoutTopic
+  AlarmTopicArn:
+    Value: !Ref AlarmTopic
