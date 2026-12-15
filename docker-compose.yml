@@ -22,3 +22,9 @@ services:
       interval: 5s
       timeout: 3s
       retries: 10
+
+  # Local stand-in for the identity provider. Any client id gets a token whose subject is that id.
+  identity:
+    image: ghcr.io/navikt/mock-oauth2-server:8.1.0
+    ports:
+      - "8091:8080"
