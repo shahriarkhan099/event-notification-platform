@@ -90,3 +90,34 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+
+  # Built natively on ARM64, the architecture every task and the function run on.
+  docker:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker build --target runtime -t notification-platform .
+      - run: docker build --target migrate -t notification-platform:migrate .
+      - name: Load the Kafka native binding
+        run: docker run --rm notification-platform --input-type=module -e "await import('@confluentinc/kafka-javascript')"
+      - name: Boot the API read-only and probe it
+        run: |
+          docker run --detach --name api --read-only --publish 3002:3002 \
+            --env DATABASE_URL=postgresql://app:app@127.0.0.1:5432/app \
+            --env AUTH_ISSUER=https://identity.example.com/ \
+            --env AUTH_AUDIENCE=notification-api \
+            --env AUTH_JWKS_URL=https://identity.example.com/jwks \
+            --env SNS_TOPIC_ARN=arn:aws:sns:eu-west-1:000000000000:fanout \
+            --env VERIFICATION_SECRET=ci-only-verification-secret-0123456789 \
+            notification-platform
+          curl --fail --silent --show-error --retry 10 --retry-all-errors --retry-delay 1 http://localhost:3002/health/live || { docker logs api; exit 1; }
+      - name: Scan the runtime image
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: notification-platform
+          severity: CRITICAL,HIGH
+          ignore-unfixed: true
+          exit-code: "1"
