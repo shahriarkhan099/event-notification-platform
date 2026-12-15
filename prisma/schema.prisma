@@ -17,6 +17,11 @@ enum Channel {
   sms
 }
 
+enum SubscriptionStatus {
+  pending
+  active
+}
+
 enum DeliveryStatus {
   pending
   sent
@@ -25,17 +30,30 @@ enum DeliveryStatus {
 }
 
 model Subscription {
-  id         String     @id @default(uuid(7)) @db.Uuid
-  userId     String     @map("user_id")
-  channel    Channel
-  address    String
-  topic      String
-  createdAt  DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
-  deliveries Delivery[]
+  id               String             @id @default(uuid(7)) @db.Uuid
+  userId           String             @map("user_id")
+  channel          Channel
+  address          String
+  topic            String
+  status           SubscriptionStatus @default(pending)
+  createdAt        DateTime           @default(now()) @map("created_at") @db.Timestamptz(3)
+  deliveries       Delivery[]
+  verificationCode VerificationCode?
 
   @@unique([userId, channel, address, topic], name: "identity", map: "subscriptions_identity")
   @@index([userId, topic, id])
   @@map("subscriptions")
+}
+
+model VerificationCode {
+  subscriptionId String       @id @map("subscription_id") @db.Uuid
+  codeHash       String       @map("code_hash")
+  attempts       Int          @default(0)
+  issuedAt       DateTime     @default(now()) @map("issued_at") @db.Timestamptz(3)
+  expiresAt      DateTime     @map("expires_at") @db.Timestamptz(3)
+  subscription   Subscription @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
+
+  @@map("verification_codes")
 }
 
 model Outbox {
@@ -57,6 +75,7 @@ model Outbox {
 }
 
 model Delivery {
+  eventSource    String         @map("event_source")
   eventId        String         @map("event_id")
   subscriptionId String         @map("subscription_id") @db.Uuid
   status         DeliveryStatus @default(pending)
@@ -68,7 +87,7 @@ model Delivery {
   updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
   subscription   Subscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
-  @@id([eventId, subscriptionId])
+  @@id([eventSource, eventId, subscriptionId])
   @@index([subscriptionId])
   @@index([createdAt])
   @@map("deliveries")
