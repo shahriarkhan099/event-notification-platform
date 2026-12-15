@@ -85,6 +85,7 @@ jobs:
               --bootstrap-server localhost:9092 --create --if-not-exists --topic "$topic" --partitions 3 --replication-factor 1
           done
       - run: npm run lint
+      - run: npm run lint:contracts
       - run: npm run format:check
       - run: npm run typecheck
       - run: npm test
