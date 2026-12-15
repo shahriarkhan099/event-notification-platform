@@ -58,6 +58,11 @@ Parameters:
   ApiDomainName:
     Type: String
     Description: The API's host name, which the certificate covers and which points at the load balancer.
+  ApiRequestsPerIp:
+    Type: Number
+    Default: 1000
+    MinValue: 100
+    Description: Requests one client IP may make in five minutes before the web ACL blocks it.
   ImageUri:
     Type: String
     Description: Runtime image of this release in ECR, built with --target runtime --platform linux/arm64.
@@ -648,6 +653,55 @@ Resources:
       LoadBalancerAttributes:
         - Key: routing.http.drop_invalid_header_fields.enabled
           Value: "true"
+
+  # The common rule set's 8 KB body rule only counts, because the API answers bodies over 16 KiB with its own 413.
+  ApiWebAcl:
+    Type: AWS::WAFv2::WebACL
+    Properties:
+      Name: !Sub ${AWS::StackName}-api
+      Scope: REGIONAL
+      DefaultAction:
+        Allow: {}
+      VisibilityConfig:
+        SampledRequestsEnabled: true
+        CloudWatchMetricsEnabled: true
+        MetricName: !Sub ${AWS::StackName}-api
+      Rules:
+        - Name: requests-per-ip
+          Priority: 0
+          Action:
+            Block: {}
+          Statement:
+            RateBasedStatement:
+              AggregateKeyType: IP
+              EvaluationWindowSec: 300
+              Limit: !Ref ApiRequestsPerIp
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${AWS::StackName}-api-requests-per-ip
+        - Name: aws-common
+          Priority: 1
+          OverrideAction:
+            None: {}
+          Statement:
+            ManagedRuleGroupStatement:
+              VendorName: AWS
+              Name: AWSManagedRulesCommonRuleSet
+              RuleActionOverrides:
+                - Name: SizeRestrictions_BODY
+                  ActionToUse:
+                    Count: {}
+          VisibilityConfig:
+            SampledRequestsEnabled: true
+            CloudWatchMetricsEnabled: true
+            MetricName: !Sub ${AWS::StackName}-api-common
+
+  ApiWebAclAssociation:
+    Type: AWS::WAFv2::WebACLAssociation
+    Properties:
+      ResourceArn: !Ref LoadBalancer
+      WebACLArn: !GetAtt ApiWebAcl.Arn
 
   # Liveness rather than readiness: a database outage would otherwise take every task out of the target group at
   # once, and the load balancer would then fail open to all of them anyway. Requests during an outage get a 500.
