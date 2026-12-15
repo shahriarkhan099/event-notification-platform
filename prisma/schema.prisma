@@ -10,38 +10,58 @@ datasource db {
   provider = "postgresql"
 }
 
-model Subscription {
-  id        String   @id
-  userId    String   @map("user_id")
-  channel   String
-  address   String
-  topic     String
-  createdAt DateTime @default(now()) @map("created_at")
+enum Channel {
+  email
+  sms
+}
 
-  @@unique([userId, channel, address, topic], map: "subscriptions_identity")
+enum DeliveryStatus {
+  pending
+  sent
+  suppressed
+  failed
+}
+
+model Subscription {
+  id         String     @id @default(uuid(7)) @db.Uuid
+  userId     String     @map("user_id")
+  channel    Channel
+  address    String
+  topic      String
+  createdAt  DateTime   @default(now()) @map("created_at") @db.Timestamptz(3)
+  deliveries Delivery[]
+
+  @@unique([userId, channel, address, topic], name: "identity", map: "subscriptions_identity")
+  @@index([userId, topic, id])
   @@map("subscriptions")
 }
 
 model Outbox {
-  id          BigInt    @id @default(autoincrement())
+  id          String    @id @default(uuid(7)) @db.Uuid
   aggregateId String    @map("aggregate_id")
   type        String
   payload     Json
-  createdAt   DateTime  @default(now()) @map("created_at")
-  publishedAt DateTime? @map("published_at")
+  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz(3)
+  publishedAt DateTime? @map("published_at") @db.Timestamptz(3)
 
   @@index([publishedAt, id])
   @@map("outbox")
 }
 
 model Delivery {
-  id             String    @id
-  eventId        String    @map("event_id")
-  subscriptionId String    @map("subscription_id")
-  status         String
-  createdAt      DateTime  @default(now()) @map("created_at")
-  sentAt         DateTime? @map("sent_at")
+  eventId        String         @map("event_id")
+  subscriptionId String         @map("subscription_id") @db.Uuid
+  status         DeliveryStatus @default(pending)
+  attempts       Int            @default(1)
+  claimedAt      DateTime?      @map("claimed_at") @db.Timestamptz(3)
+  sentAt         DateTime?      @map("sent_at") @db.Timestamptz(3)
+  lastError      String?        @map("last_error")
+  createdAt      DateTime       @default(now()) @map("created_at") @db.Timestamptz(3)
+  updatedAt      DateTime       @updatedAt @map("updated_at") @db.Timestamptz(3)
+  subscription   Subscription   @relation(fields: [subscriptionId], references: [id], onDelete: Cascade)
 
-  @@unique([eventId, subscriptionId])
+  @@id([eventId, subscriptionId])
+  @@index([subscriptionId])
+  @@index([createdAt])
   @@map("deliveries")
 }
