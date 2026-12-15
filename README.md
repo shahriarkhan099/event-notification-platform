@@ -180,13 +180,13 @@ sam deploy --guided
 
 ## What a failure looks like
 
-| Failure | What the code does |
-| --- | --- |
-| Empty field, bad channel, email without @ | 400, nothing written |
-| Crash inside the subscription transaction | subscription and outbox both gone |
-| Same identity inserted twice | one row, one outbox event |
-| Broker down during publish | row stays unpublished |
-| Send throws | Redis key and pending row are released, error propagates |
-| Same event delivered again after success | sent row is skipped |
-| Receive count above 5 | message id is a batch failure, delivery is not called |
-| Database check fails | `GET /health` returns 503 |
+| Failure                                   | What the code does                                       |
+| ----------------------------------------- | -------------------------------------------------------- |
+| Empty field, bad channel, email without @ | 400, nothing written                                     |
+| Crash inside the subscription transaction | subscription and outbox both gone                        |
+| Same identity inserted twice              | one row, one outbox event                                |
+| Broker down during publish                | row stays unpublished                                    |
+| Send throws                               | Redis key and pending row are released, error propagates |
+| Same event delivered again after success  | sent row is skipped                                      |
+| Receive count above 5                     | message id is a batch failure, delivery is not called    |
+| Database check fails                      | `GET /health` returns 503                                |

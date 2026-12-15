@@ -1,33 +1,68 @@
-export class InvalidSubscription extends Error {
-  constructor(message: string) {
-    super(message);
-    this.name = "InvalidSubscription";
-  }
-}
+import { z } from "zod";
+import { ORDER_EVENT_TYPES } from "./order-events.js";
+
+export const SUBSCRIPTION_CREATED = "subscription.created";
+export const SUBSCRIPTION_DELETED = "subscription.deleted";
+export const SUBSCRIPTION_VERIFIED = "subscription.verified";
+
+export type Channel = "email" | "sms";
+
+/** Only active subscriptions are notified. A new one stays pending until its owner proves they hold the address. */
+export type SubscriptionStatus = "pending" | "active";
 
 export type NewSubscription = {
   userId: string;
-  channel: string;
+  channel: Channel;
   address: string;
   topic: string;
 };
 
-export type SavedSubscription = NewSubscription & {
+export type Subscription = NewSubscription & {
   id: string;
+  status: SubscriptionStatus;
   createdAt: Date;
 };
 
-export function assertSubscription(input: NewSubscription): NewSubscription {
-  const userId = input.userId.trim();
-  const channel = input.channel.trim();
-  const address = input.address.trim();
-  const topic = input.topic.trim();
-  if (!userId) throw new InvalidSubscription("userId is required");
-  if (channel !== "email" && channel !== "sms") throw new InvalidSubscription("channel must be email or sms");
-  if (!address) throw new InvalidSubscription("address is required");
-  if (channel === "email" && !address.includes("@")) {
-    throw new InvalidSubscription("email address must contain @");
+export type ValidationIssue = { path: string[]; message: string };
+
+export class InvalidSubscriptionError extends Error {
+  override readonly name = "InvalidSubscriptionError";
+
+  constructor(readonly issues: ValidationIssue[]) {
+    super(issues.map((issue) => `${issue.path.join(".") || "subscription"}: ${issue.message}`).join("; "));
   }
-  if (!topic) throw new InvalidSubscription("topic is required");
-  return { userId, channel, address, topic };
+}
+
+const E164_PHONE = /^\+[1-9]\d{6,14}$/;
+
+/** The order event a subscription listens for. */
+export const topicSchema = z.enum(ORDER_EVENT_TYPES, { error: `must be one of ${ORDER_EVENT_TYPES.join(", ")}` });
+
+const topic = z.string().trim().pipe(topicSchema);
+
+const subscriptionRequestSchema = z.discriminatedUnion(
+  "channel",
+  [
+    z.object({
+      channel: z.literal("email"),
+      address: z.string().trim().toLowerCase().pipe(z.email().max(254)),
+      topic,
+    }),
+    z.object({
+      channel: z.literal("sms"),
+      address: z.string().trim().regex(E164_PHONE, "must be an E.164 phone number"),
+      topic,
+    }),
+  ],
+  // Despite zod's typing, this map also sees a body that is not an object, which keeps its default message.
+  { error: (issue: { code: string }) => (issue.code === "invalid_union" ? "must be email or sms" : undefined) },
+);
+
+/** Validates where and what to notify. Who is subscribing comes from their credentials, never from the request. */
+export function parseNewSubscription(userId: string, input: unknown): NewSubscription {
+  const result = subscriptionRequestSchema.safeParse(input);
+  if (result.success) return { userId, ...result.data };
+  throw new InvalidSubscriptionError(
+    result.error.issues.map((issue) => ({ path: issue.path.map(String), message: issue.message })),
+  );
 }
