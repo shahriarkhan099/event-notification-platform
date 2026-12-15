@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@aws-lambda-powertools/metrics": "^2.37.0",
+    "@aws-sdk/client-sns": "^3.1189.0",
     "@opentelemetry/api": "^1.10.0",
     "@opentelemetry/context-async-hooks": "^3.1.2",
     "@opentelemetry/core": "^3.1.2",
